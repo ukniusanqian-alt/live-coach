@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f7f6f0">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="实时教练">
+  <meta name="mobile-web-app-capable" content="yes">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <title>实时教练</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 64 64' fill='none' stroke='%23105547' stroke-width='5' stroke-linecap='round'%3E%3Ccircle cx='32' cy='16' r='5'/%3E%3Cpath d='M32 25v11M15 20l8 7 9-2 9 2 8-7M22 51l4-14 6-1 6 1 4 14'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="row mast">
+    <h1>实时教练</h1>
+    <button class="sound" id="mute" aria-pressed="false">声音开</button>
+  </header>
+  <main>
+    <div class="row plans">
+      <div id="tabs" role="group" aria-label="选择计划"></div>
+      <span id="today">正在读取计划</span>
+      <div id="planTools" hidden>
+        <button id="install" aria-expanded="false" aria-controls="installer">装计划</button>
+        <button id="copy" hidden>复制计划链接</button>
+      </div>
+    </div>
+    <section class="panel" id="installer" hidden>
+      <label for="planInput" id="inputLabel">粘贴整条计划链接，或井号后面的内容</label>
+      <textarea id="planInput" rows="2" spellcheck="false" autocomplete="off" autocapitalize="none" autocorrect="off"></textarea>
+      <div class="row">
+        <p>链接含有计划内容，请只在自己的设备间传递。</p>
+        <button id="cancelPlan">取消</button>
+        <button class="primary" id="applyPlan">确定</button>
+      </div>
+    </section>
+    <p id="planNote" role="status" hidden></p>
+    <p id="offline" role="status" hidden></p>
+    <div class="workspace">
+      <section aria-label="当前动作" class="panel coach">
+        <div class="row">
+          <button class="step" id="prev" aria-label="上一个动作" disabled>‹</button>
+          <div class="heading">
+            <h2 id="move" aria-describedby="untested">准备跟练</h2>
+            <p id="untested" hidden></p>
+            <p id="goal"></p>
+          </div>
+          <button class="step" id="next" aria-label="下一个动作" disabled>›</button>
+        </div>
+        <div class="stage">
+          <div id="feed">
+            <video id="video" muted playsinline disablepictureinpicture></video>
+            <canvas id="skeleton" aria-hidden="true"></canvas>
+            <div id="empty">
+              <svg width="66" height="66" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+                <path d="M6 17V8q0-2 2-2h9M47 6h9q2 0 2 2v9M58 47v9q0 2-2 2h-9M17 58H8q-2 0-2-2v-9"/>
+                <circle cx="32" cy="16" r="4.5"/>
+                <path d="M32 25v11M15 20l8 7 9-2 9 2 8-7M22 51l4-14 6-1 6 1 4 14" stroke-width="3.5"/>
+              </svg>
+              <p id="preview">请让全身入镜</p>
+            </div>
+            <button id="swap" hidden>切换镜头</button>
+          </div>
+          <div class="counter">
+            <p id="round"></p>
+            <span id="phase">准备</span>
+            <strong id="number">0</strong>
+            <p id="unit"></p>
+            <div aria-hidden="true" class="meter"><i id="progress"></i></div>
+            <p id="hold"></p>
+          </div>
+        </div>
+        <p id="hint" role="status"></p>
+        <p class="tempo" id="tempo"></p>
+        <p class="warning" id="error" role="alert" hidden></p>
+        <div class="buttons" id="initial">
+          <button id="start" class="primary" disabled>开始</button>
+          <button id="manual" disabled>手动跟练</button>
+          <button id="cancel" hidden>取消准备</button>
+        </div>
+        <div id="controls" hidden>
+          <p id="correction" hidden></p>
+          <div class="buttons">
+            <button id="minus">− 减一下</button>
+            <button id="plus">＋ 加一下</button>
+            <button id="discard">这组不算</button>
+            <button id="finish" class="primary">结束这组</button>
+          </div>
+          <div class="row meta"><span id="status"></span><button id="toHand">改手动</button><button id="stop">结束训练</button></div>
+        </div>
+        <p class="meta" id="privacy">画面只在本机识别，不录像。记录只存在这个浏览器里。</p>
+        <p class="warning" id="soundNote" hidden></p>
+      </section>
+      <aside>
+        <section class="panel" id="result" hidden>
+          <h3>录像结果</h3>
+          <p id="metrics"></p>
+          <div id="breakdown"></div>
+        </section>
+        <section class="panel">
+          <div class="row"><h3 id="planTitle">这套动作</h3><span id="planProgress"></span></div>
+          <div id="list"></div>
+          <details open>
+            <summary>怎么拍，怎么练</summary>
+            <p id="position"></p><p id="how"></p><p id="tested"></p>
+          </details>
+        </section>
+        <section class="panel">
+          <h3>今天的记录</h3>
+          <p class="warning" id="storeNote" hidden></p>
+          <div id="history"></div>
+          <button class="export" id="export" disabled>导出今天的记录</button>
+        </section>
+        <a class="back" id="back" hidden href="./">回到跟练</a>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>
