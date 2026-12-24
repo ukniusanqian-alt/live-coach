@@ -1,4 +1,4 @@
-import {Coach} from './engine.js';
+import {Coach, CameraOrientation} from './engine.js';
 import {getMove, moves} from './moves.js';
 import {Training} from './session.js';
 import {decodePlan, encodePlan, validatePlan} from './planlink.js';
@@ -37,11 +37,14 @@ function el(tag, text) {
 }
 const clock = () => performance.now() / 1000;
 let plans, training, coach, definition, detector, delegate;
+let view, detectorMode, rotated;
 let running = false, busy = false, hand = false;
 let facing = readSetting('camera') === 'environment' ? 'environment' : 'user';
 let muted = replay || readSetting('mute') === '1';
 let clipURL, wake, startTime, lastFrame, processed, wallStart, generation = 0;
-let timer, frameCallback, message = '', messageUntil = 0, hint = '', hintSince = 0;
+let timer, frameCallback, message = '', messageUntil = 0, hint = '', hintSince = null;
+let preparationTimer, sawPerson = false, warned = false, nextWarning = 0, lastRep = -Infinity;
+const previewed = new WeakSet();
 let lastHold = 0, manualTimer = false, carry = 0, manualFrom = 0;
 const now = () => replay ? video.currentTime : clock() - startTime;
 const hold = t => carry + (manualTimer ? Math.max(0, t - manualFrom) : (coach?.hold || 0));
@@ -71,6 +74,34 @@ function say(text, interrupt = false) {
   };
   synth.resume();
   synth.speak(line);
+  return true;
+}
+
+// 只在收到识别结果时检查取景，不让歇息时间累积成三秒。
+// 这些句子只排队。报数到来时可以清掉提示，反过来不允许。
+function framingFeedback(suggestion, t) {
+  if (replay || training.rest || handOnly() || manualTimer) return;
+  // 首帧起计，只在正常和异常之间切换时重新计时。屏幕照常显示最新问题。
+  if (hintSince == null || Boolean(hint) !== Boolean(suggestion)) hintSince = t;
+  hint = suggestion;
+  if (training.live || t - lastRep < 15 || muted || synth?.speaking || synth?.pending) return;
+  if (!hint) {
+    // 首次摆好只说开练。以后只有确实念过问题才说恢复，绝不提前解除十秒间隔。
+    if (sawPerson && !warned) return;
+    if (t - hintSince < (sawPerson ? 2 : 1)) return;
+    if (say(sawPerson ? '好了，看到你了' : '看到你了，开始吧')) {
+      if (warned) nextWarning = Math.max(nextWarning, now() + 8);
+      sawPerson = true;
+      warned = false;
+    }
+  } else if (t - hintSince >= 3 && t >= nextWarning) {
+    const positioning = coach.positioning && hint === definition.camera;
+    if (say(positioning ? '请摆好起始姿势，让我看到全身' : hint)) {
+      warned = true;
+      // 按实际送出朗读的时刻计时，避免探测耗时挤掉两句之间的间隔。
+      nextWarning = now() + 10;
+    }
+  }
 }
 voice();
 synth?.addEventListener?.('voiceschanged', () => {
@@ -125,7 +156,8 @@ function breakdown(row, parent, expand = false) {
     const span = rep.manual ? '手动补记' : duration(rep.start) + ' 至 ' + duration(rep.end);
     const timing = '上 ' + duration(rep.up) + '，顶停 ' + duration(rep.top)
       + '，下 ' + duration(rep.down) + '，底停 ' + duration(rep.bottom);
-    const text = rep.manual ? span : span + '。' + timing + (rep.full === false ? '，幅度偏小' : '');
+    const gap = rep.missing ? '，顶端有 ' + duration(rep.missing) + ' 未识别' : '';
+    const text = rep.manual ? span : span + '。' + timing + gap + (i >= 3 && rep.full === false ? '，幅度偏小' : '');
     detail.append(el('p', (rep.side ? rep.side + '侧 · ' : '') + '第 ' + (i + 1) + ' 下 · ' + text));
   });
   parent.append(detail);
@@ -167,13 +199,15 @@ function resetDetector(preserve = false) {
   carry = 0;
   manualTimer = false;
   lastHold = 0;
+  warned = false;
   hint = '';
+  hintSince = null;
   message = '';
   const reverse = !!training.round.reverse;
   if (!running || handOnly() || training.done) coach = null;
   // 自动收组的同一帧，另一只手可能已经完成第一下。原动作与方向不变时沿用它。
   else if (!preserve || coach?.move !== definition || coach.reverse !== reverse) {
-    coach = new Coach(definition, {aspect: video.videoWidth / video.videoHeight || 9/16, reverse});
+    coach = new Coach(definition, {aspect:inputAspect(), reverse, camera:!replay});
   }
   pen.clearRect(0, 0, canvas.width, canvas.height);
 }
@@ -235,10 +269,11 @@ function flash(text, t, seconds = 4) {
   message = text;
   messageUntil = t + seconds;
 }
+const remaining = (rest, t) => Math.max(0, Math.ceil(rest.until - t));
 function render(t) {
   const {round, number, rest, done, live, item} = training;
   const previous = rest?.row;
-  const value = done ? previous.count : rest ? Math.max(0, Math.ceil(rest.until - t)) : training.count(hold(t));
+  const value = done ? previous.count : rest ? remaining(rest, t) : training.count(hold(t));
   const unit = done ? previous.unit : rest ? '秒' : round.unit;
   const roundNumber = number > item.rounds.length && !replay
     ? '加练第 ' + (number - item.rounds.length) + ' 组'
@@ -263,7 +298,9 @@ function render(t) {
   else if (training.timed && live) tip = '正在计时，撑完后可以点结束这组。';
   else if (training.timed && !hand) tip = '摆好侧桥姿势会自动计时，也可以手动点开始计时。';
   else if (hand) tip = training.timed ? '点开始计时，撑完后点结束这组。' : '做完一下就点加一下，整组做完点结束这组。';
-  else tip = live ? '正在跟练，按自己的节奏做。' : '直接开始做，确认开组后会报当前次数，前几下也算。';
+  else tip = live ? '正在跟练，按自己的节奏做。'
+    : replay ? '直接开始做，确认开组后会报当前次数，前几下也算。'
+    : '做完第一下会报数，连续两下确认开组。';
   label('hint', tip);
   $('hint').classList.toggle('warn', warn);
   note('correction', previous ? '刚练完 · ' + shortName(previous.move) + ' ' + previous.count + ' ' + previous.unit + '，可在这里改数' : '');
@@ -294,7 +331,7 @@ function progress(t, cue = '', interrupt = false) {
     text += '，到目标了';
     flash('已经达到目标。', t);
   }
-  if (cue && !training.cue) {
+  if (cue) {
     training.cue = cue;
     text += '。' + cue;
     flash(cue, t, 5);
@@ -305,40 +342,69 @@ function commit(end, seconds, automatic = false) {
   const restSeconds = definition?.rest || 75;
   const row = training.close(end, seconds, restSeconds);
   if (!row) return;
+  if (row.unit === '秒') lastRep = row.end;
   save();
   updateMove(automatic);
-  say(training.done ? '最后一个动作已完成' : '这组结束，歇一会儿。接下来，' + announceMove());
+  const amount = row.unit === '秒' ? '撑了 ' + row.count + ' 秒' : row.count + ' 下';
+  // 倒计时从最后一下归位算起，自动判停已经用掉的时间不能再报一遍。
+  const left = remaining(training.rest, now());
+  const next = training.done ? '最后一个动作已完成。'
+    : (left ? '歇 ' + left + ' 秒。' : '') + '接下来，' + announceMove();
+  const summary = '这组结束，' + amount + '。' + next;
+  if (automatic) return summary;
+  say(summary);
 }
 function restOver() {
   training.rest = null;
-  say('歇够了，' + announceMove(), true);
+  hint = '';
+  hintSince = null;
+  say('歇够了，' + announceMove());
 }
 function events(batch, t) {
-  // 补报的每一下都存明细。同一次确认只读当前组的最新计数。
-  let counted = false, cue = '';
+  const source = coach;
+  let counted = false, cue = '', queued = false, summary;
   for (const event of batch) {
+    if (source !== coach) break; // 自动换到新动作后，不消费旧动作同帧残留的候选
+    // 第一下尚未确认开组也给足静默时间。漏检后仍由引擎原有的判停逻辑收组。
+    if (event.type === 'candidate' || event.type === 'rep') lastRep = t;
+    if (event.type === 'candidate' && !training.done && source.canPreview(event.rep, training.rest?.row.end)) {
+      const next = training.count(hold(t)) + 1;
+      if (say(String(next), true)) previewed.add(event.rep);
+    }
     if (event.type === 'start') training.begin(event.start);
     if (event.type === 'rep') {
       if (!training.live) training.begin(event.rep.start);
       training.live.reps.push({...event.rep, reportedAt:event.at});
+      // 补记只入账一次。若保守地跳过了候选预报，确认时把两个数依次读完。
+      if (event.backfill && !previewed.has(event.rep)) queued = say(String(training.count(hold(t))), true);
       counted = true;
       cue ||= event.cue;
     }
     if (event.type === 'end') {
-      if (counted) progress(t, cue, true);
-      counted = false;
+      if (counted) progress(t, cue, !queued);
+      counted = queued = false;
       cue = '';
-      commit(event.end, event.seconds + carry, true);
+      summary = commit(event.end, event.seconds + carry, true);
     }
   }
-  if (counted) progress(t, cue, true);
+  if (counted) progress(t, cue, !queued);
+  // 换手时同一帧可能有下一侧的「1」。先清队列报数，再排结束语。
+  if (summary) say(summary);
 }
 function tick() {
   if (!running || busy || training.done) return;
   const t = now();
   if (!replay && coach && t - lastFrame > 0.6) events(coach.tick(t), t);
-  if (training.rest && !training.done && t >= training.rest.until) restOver();
-  if (training.live && training.timed) progress(t);
+  const rest = training.rest;
+  if (rest && !training.done) {
+    const left = remaining(rest, t);
+    if (!left) restOver();
+    else if (left === 10 && !rest.tenSaid) {
+      rest.tenSaid = true;
+      say('还有十秒');
+    }
+  }
+  if (training.live && training.timed) progress(t, '', true);
   render(t);
 }
 for (const delta of [-1, 1]) {
@@ -346,6 +412,7 @@ for (const delta of [-1, 1]) {
     const t = now();
     if (!training.rest && training.timed && !training.live) return;
     training.adjust(delta, t, hold(t));
+    if (!training.rest && delta > 0 && !training.timed) lastRep = t;
     if (training.rest) save();
     else if (training.live) progress(t);
     render(t);
@@ -374,29 +441,47 @@ $('finish').onclick = () => {
   render(t);
 };
 
-async function createDetector(device) {
+async function createDetector(device, runningMode) {
   const {FilesetResolver, PoseLandmarker} = await import('./vendor/tasks-vision/vision_bundle.mjs');
   const files = await FilesetResolver.forVisionTasks('./vendor/tasks-vision/wasm');
   return PoseLandmarker.createFromOptions(files, {
     baseOptions: {modelAssetPath: './models/pose_landmarker_' + model + '.task', delegate: device},
-    runningMode: 'VIDEO', numPoses: 2, outputSegmentationMasks: false
+    runningMode, numPoses: 2, outputSegmentationMasks: false
   });
 }
 async function prepare(device, token) {
   let task;
-  try { task = await createDetector(device); }
+  const mode = view?.probing && definition ? 'IMAGE' : 'VIDEO';
+  try { task = await createDetector(device, mode); }
   catch (error) {
     if (device === 'GPU' && token === generation) return prepare('CPU', token);
     throw error;
   }
   if (token !== generation) { task.close(); return false; }
   detector = task;
+  detectorMode = mode;
   delegate = device;
   return true;
 }
 const bones = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],
   [23,25],[25,27],[24,26],[26,28],[27,29],[29,31],[28,30],[30,32]];
-function draw(person) {
+function inputAspect() {
+  const aspect = video.videoWidth / video.videoHeight || 9/16;
+  return view?.turn ? 1 / aspect : aspect;
+}
+// 保留原始预览。顺时针 (x,y) → (1-y,x)，逆时针 → (y,1-x)。
+function modelInput(turn) {
+  if (!turn) return video;
+  const {videoWidth:w, videoHeight:h} = video;
+  rotated ??= document.createElement('canvas');
+  if (rotated.width !== h) rotated.width = h;
+  if (rotated.height !== w) rotated.height = w;
+  const ctx = rotated.getContext('2d', {alpha:false});
+  ctx.setTransform(0, turn, -turn, 0, turn > 0 ? h : 0, turn > 0 ? 0 : w);
+  ctx.drawImage(video, 0, 0);
+  return rotated;
+}
+function draw(person, turn = 0) {
   if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
@@ -404,7 +489,14 @@ function draw(person) {
   const w = canvas.width, h = canvas.height, scale = Math.max(w,h) / 720;
   pen.clearRect(0, 0, w, h);
   if (!person) return;
-  const point = i => person[i]?.visibility > 0.3 && [person[i].x * w, person[i].y * h];
+  // 只在叠画时做逆变换。前置镜像由同一层 CSS 同时应用于视频和骨架。
+  const point = i => {
+    if (!(person[i]?.visibility > 0.3)) return;
+    const {x,y} = person[i];
+    if (turn > 0) return [y * w, (1 - x) * h];
+    if (turn < 0) return [(1 - y) * w, x * h];
+    return [x * w, y * h];
+  };
   pen.lineCap = 'round';
   pen.beginPath();
   for (const [from, to] of bones) {
@@ -427,31 +519,53 @@ function draw(person) {
 
 function requestFrame(token) {
   if (!running || token !== generation || busy || hand) return;
-  const callback = (timestamp, metadata) => {
+  const callback = async (timestamp, metadata) => {
     if (!running || token !== generation || busy) return;
     const t = replay ? (metadata?.mediaTime ?? video.currentTime) : now();
     if (!video.paused && video.readyState >= 2 && t > lastFrame && !training.done) {
-      let result;
-      try { result = detector.detectForVideo(video, Math.round(t * 1000000) / 1000); }
-      catch {
+      let people;
+      try {
+        const probe = view && coach && view.prepare(t, coach, training.live, video.videoWidth / video.videoHeight);
+        const mode = probe ? 'IMAGE' : 'VIDEO';
+        if (detectorMode !== mode) {
+          // 单图之间不沿用跟踪框。切回视频时由 MediaPipe 重建跟踪图，从选定方向重新找人。
+          const ready = detector.setOptions({runningMode:mode});
+          if (ready) await ready;
+          if (token !== generation || busy || !running || frameCallback !== id) return;
+          detectorMode = mode;
+        }
+        if (probe) {
+          const prior = view.turn;
+          people = view.sample(t, turn => detector.detect(modelInput(turn)).landmarks);
+          // 即使两个方向的宽高比一样，也要清掉原跟踪人、半程波形和起点。
+          if (view.turn !== prior) coach = new Coach(definition, {aspect:inputAspect(), reverse:coach.reverse, camera:true});
+        } else {
+          people = detector.detectForVideo(modelInput(view?.turn), Math.round(t * 1000000) / 1000).landmarks;
+        }
+      } catch {
+        if (token !== generation || busy || !running || frameCallback !== id) return;
         if (delegate === 'GPU') return fallback(token);
         return fail('无法继续识别关节，请重新开始或改用手动跟练。');
       }
       lastFrame = t;
       processed++;
       if (coach) {
-        if (video.videoWidth && video.videoHeight) coach.resize(video.videoWidth / video.videoHeight);
-        const batch = coach.push(t, result.landmarks);
-        draw(result.landmarks[coach.index]);
+        if (video.videoWidth && video.videoHeight) coach.resize(inputAspect());
+        const batch = coach.push(t, people);
+        view?.observe(t, coach);
+        draw(people[coach.index], view?.turn);
         const suggestion = coach.hint || '';
-        if (hint !== suggestion) { hint = suggestion; hintSince = t; }
         events(batch, t);
-      } else draw(result.landmarks[0]);
+        if (replay) {
+          if (hint !== suggestion) { hint = suggestion; hintSince = t; }
+        } else framingFeedback(suggestion, t);
+      } else draw(people[0], view?.turn);
       render(t);
     }
     requestFrame(token);
   };
-  frameCallback = video.requestVideoFrameCallback ? video.requestVideoFrameCallback(callback) : requestAnimationFrame(callback);
+  const id = video.requestVideoFrameCallback ? video.requestVideoFrameCallback(callback) : requestAnimationFrame(callback);
+  frameCallback = id;
 }
 function cancelFrame() {
   if (frameCallback == null) return;
@@ -480,12 +594,13 @@ function releaseCamera() {
   if (stream) for (const track of stream.getTracks()) track.stop();
   video.srcObject = null;
 }
-async function camera(token) {
+async function camera(token, onOpen) {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: false, video: {facingMode: {ideal:facing}, width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:30,max:30}}
   });
   if (token !== generation) { stream.getTracks().forEach(track => track.stop()); return; }
   video.srcObject = stream;
+  onOpen?.();
   const track = stream.getVideoTracks()[0];
   const actual = track.getSettings?.().facingMode || facing;
   $('feed').classList.toggle('mirror', actual === 'user');
@@ -510,6 +625,8 @@ $('swap').onclick = async () => {
     await camera(token);
     if (token !== generation) return;
     saveSetting('camera', facing);
+    view.scan();
+    detectorMode = null;
     if (!manualTimer) {
       resetDetector();
       carry = frozen;
@@ -537,6 +654,7 @@ function useHand() {
   releaseCamera();
   try { detector?.close(); } catch { /* 识别模块已关闭。 */ }
   detector = null;
+  view = rotated = null;
   coach = null;
   hint = '';
   message = '';
@@ -575,6 +693,7 @@ function teardown() {
   generation++;
   busy = false;
   running = false;
+  clearInterval(preparationTimer);
   clearInterval(timer);
   cancelFrame();
   wake?.release().catch(() => {});
@@ -591,6 +710,7 @@ function teardown() {
   }
   try { detector?.close(); } catch { /* 图形上下文已被系统回收。 */ }
   detector = null;
+  view = rotated = null;
   $('feed').className = '';
   $('empty').hidden = false;
   label('preview', replay ? '本机录像' : '请让全身入镜');
@@ -644,7 +764,7 @@ async function start(manual = false) {
   $('manual').disabled = true;
   $('result').hidden = true;
   newTraining(training.plan, training.index);
-  label('hint', hand ? '准备手动跟练。' : replay ? '正在加载本机模型和录像。' : '请允许使用摄像头，正在准备识别。');
+  label('hint', hand ? '准备手动跟练。' : replay ? '正在加载本机模型和录像。' : '请允许使用摄像头。');
   let failure = '请允许使用摄像头，或先手动跟练。';
   try {
     if (!replay) {
@@ -654,7 +774,16 @@ async function start(manual = false) {
           failure = '这里不能调用摄像头，请使用本机地址或安全连接。';
           throw Error();
         }
-        await camera(token);
+        await camera(token, () => {
+          const opened = clock();
+          const waiting = () => {
+            if (token !== generation || running) return;
+            const seconds = Math.floor(clock() - opened);
+            label('hint', '摄像头已开，正在准备识别程序。第一次要下载，要等一会儿（已等 ' + seconds + ' 秒）。');
+          };
+          waiting();
+          preparationTimer = setInterval(waiting, 1000);
+        });
       }
     } else {
       delete window.__liveCoachResult;
@@ -672,6 +801,7 @@ async function start(manual = false) {
     if (token !== generation) return;
     if (!hand) {
       failure = '本机模型没有加载成功，请检查识别文件。';
+      view = replay ? null : new CameraOrientation();
       const device = query.get('delegate') === 'cpu' ? 'CPU' : 'GPU';
       if (!await prepare(device, token)) return;
     }
@@ -683,6 +813,10 @@ async function start(manual = false) {
       video.onended = () => { if (token === generation) stop(true); };
       video.onerror = () => { if (token === generation) fail('录像未能读完，请检查本机小样。'); };
     }
+    clearInterval(preparationTimer);
+    sawPerson = false;
+    nextWarning = 0;
+    lastRep = -Infinity;
     processed = 0;
     lastFrame = -1;
     wallStart = startTime = clock();
@@ -718,12 +852,13 @@ window.addEventListener('pagehide', () => {
   else if (busy) teardown();
 });
 
-let activePlan, shareLink, displayedDay, installing = false;
+let activePlan, shareLink, displayedDay, installing;
 function planNotice(text = '', warn = false) {
   $('planNote').classList.toggle('warn', warn);
   note('planNote', text);
 }
 function closeInstaller() {
+  installing = null;
   $('installer').hidden = true;
   $('install').setAttribute('aria-expanded', 'false');
   $('planInput').value = '';
@@ -731,14 +866,19 @@ function closeInstaller() {
 function openInstaller(link = '') {
   $('installer').hidden = false;
   $('install').setAttribute('aria-expanded', 'true');
-  label('inputLabel', link ? '未能自动复制，请长按下方链接复制' : '粘贴整条计划链接，或井号后面的内容');
+  label('inputLabel', link ? '未能自动复制，请长按下方链接复制' : '粘贴计划链接或井号后的内容，验证通过后自动装上。');
   label('cancelPlan', link ? '关闭' : '取消');
-  $('applyPlan').hidden = !!link;
+  $('applyPlan').hidden = $('pastePlan').hidden = !!link;
   const field = $('planInput');
   field.readOnly = !!link;
   field.value = link;
-  field.focus();
-  if (link) field.select();
+  if (link) {
+    field.focus();
+    field.select();
+  } else {
+    // 打开时先让人看到粘贴按钮，避免手机键盘盖住它。
+    $('pastePlan').focus();
+  }
 }
 $('install').onclick = () => {
   planNotice();
@@ -812,27 +952,43 @@ function savePlan(data) {
     planNotice('计划已打开，但没能存到本机。请保留完整链接，下次用它打开。', true);
   }
 }
-$('applyPlan').onclick = async () => {
-  if (busy || running || installing) return;
-  const input = $('planInput').value;
-  installing = true;
-  $('applyPlan').disabled = $('cancelPlan').disabled = $('install').disabled = true;
+async function applyPlan(paste = false) {
+  const field = $('planInput');
+  if (busy || running || $('installer').hidden || field.readOnly) return;
+  // 剪贴板授权和解压都可能耗时。只接纳最后一次输入，取消后不能再替换计划。
+  const request = Symbol();
+  installing = request;
   try {
+    if (paste) {
+      let text;
+      try { text = await navigator.clipboard.readText(); } catch { /* 下方提示手动粘贴。 */ }
+      if (installing !== request) return;
+      if (!text?.trim()) {
+        planNotice('读不到剪贴板，请在框里长按粘贴。', true);
+        field.focus();
+        return;
+      }
+      field.value = text;
+    }
+    const input = field.value;
+    if (!input.trim()) return planNotice();
     const data = await decodePlan(input);
-    closeInstaller();
+    if (installing !== request) return;
     selectPlan(data);
     savePlan(data);
     // 只采用已校验的片段，不打开或沿用粘贴过来的网址。
     const fragment = '#' + input.slice(input.indexOf('#') + 1).trim();
     try { window.history.replaceState(null, '', fragment); }
     catch { planNotice('计划已打开，但网址未更新。请复制计划链接留存。', true); }
+    closeInstaller();
   } catch (error) {
-    planNotice(error.message, true);
+    if (installing === request) planNotice(error.message, true);
   } finally {
-    installing = false;
-    $('applyPlan').disabled = $('cancelPlan').disabled = $('install').disabled = false;
+    if (installing === request) installing = null;
   }
-};
+}
+$('pastePlan').onclick = () => applyPlan(true);
+$('planInput').oninput = $('applyPlan').onclick = () => applyPlan();
 async function readPlan() {
   if (location.hash) {
     try {

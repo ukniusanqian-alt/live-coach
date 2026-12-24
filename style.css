@@ -33,6 +33,7 @@ main,.mast {width:min(1120px,calc(100% - 24px)); margin:auto}
 #installer,#planNote,#offline {margin-bottom:12px; font-size:14px; color:var(--muted)}
 #installer label {color:var(--ink); font-weight:650}
 #installer button {flex:none}
+#installer .row {flex-wrap:wrap}
 #installer .row p {font-size:13px; margin-right:auto}
 #planInput {display:block; width:100%; font:inherit; font-size:16px; line-height:1.4; resize:vertical; border:1px solid #9bb4a7; border-radius:10px; margin:10px 0; padding:8px; color:var(--ink)}
 #planInput:focus {outline:2px solid var(--green)}

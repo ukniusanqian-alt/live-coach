@@ -2,9 +2,9 @@
 // 保留动作本身的几何关系，删除各动作手填的起点、终点坐标。
 const front = '手机正对你，离约三米，镜头齐胸，举起双手也要拍全。'
 const side = '手机放在正侧面，离约三米，镜头齐腰，手脚都留在画面里。'
-const floor = '手机放在垫子长边外约两米半，垫高到膝盖，横着拍全身，避开逆光。'
+const floor = '手机放在垫子长边外，垫高到膝盖，从侧面拍到全身，避开逆光。竖着放要离远些（约三米），横过来放两米左右就够。'
 const seated = '手机在正侧面约两米半，镜头齐坐着的胸口，把手伸到最远也要拍全。'
-const bridge = {pause:2, releaseSlow:true, posture:'floor', minSpan:.075}
+const bridge = {pause:2, releaseSlow:true, posture:'bridge', minSpan:.075}
 const bench = {downFirst:true, effort:1, release:2, pause:0, posture:'incline'}
 const benchCamera = '手机放在凳子正侧面约两米半，镜头齐凳面上方半米，拍全头、胯和哑铃。'
 const common = Object.freeze({kind:'reps', posture:'upright', sides:false, downFirst:false,
@@ -20,7 +20,7 @@ export function blindMove({signal,posture,downFirst,sides,kind}) {
   return Object.freeze({...common,signal,posture,downFirst,sides,kind})
 }
 
-add('平凳哑铃卧推','bench',benchCamera,'放两秒，推一秒，到顶不停',{...bench,posture:'floor'})
+add('平凳哑铃卧推','bench',benchCamera,'放两秒，推一秒，到顶不停',{...bench,posture:'flat'})
 add('上斜哑铃卧推','bench',benchCamera,'放两秒，推一秒，到顶不停',bench)
 add('坐姿推胸机','press',seated,'推一秒，放两秒',{effort:1,release:2})
 add('绳索下压','pressDown',side,'往下压直，慢慢放回胸口',{downFirst:true,releaseSlow:true})
@@ -32,8 +32,8 @@ add('夹腿机','knees','手机正对膝盖，离约两米半，镜头齐坐着�
 add('站姿提踵','heel','手机在侧面约两米，垫高到小腿，脚尖和脚跟都要看得见。','踮到最高停一秒再放下',
   {pause:1,slowOut:true,minSpan:.05})
 add('鸟狗式','bird',floor,'每下伸平停五秒，左右交替',{tested:true,pause:5,posture:'floor',min:2})
-add('侧桥','plank',floor,'撑二十秒，换边',{kind:'hold',posture:'floor',pause:20})
-add('高位下拉机','pull',front,'拉到锁骨稍停，两秒放回',{tested:true,downFirst:true,release:2})
+add('侧桥','plank',floor,'撑二十秒，换边',{kind:'hold',posture:'side',pause:20})
+add('高位下拉机','pull',front,'拉到锁骨稍停，两秒放回',{tested:true,posture:'pulldown',downFirst:true,release:2})
 add('坐姿划船机(胸口有靠垫)','row',seated,'向后拉，两秒送回',{tested:true,release:2})
 add('坐姿推肩机','overhead',front,'到顶不停，两秒放回',{tested:true,release:2,pause:0})
 add('坐姿哑铃侧平举','raise',front,'抬到肩高，两秒放下',{release:2})
@@ -41,15 +41,15 @@ add('坐姿哑铃侧平举','raise',front,'抬到肩高，两秒放下',{release
 // 考过只表示有回放题，不表示识别没有误差。
 add('臀桥','bridge',floor,'顶上停两秒，慢慢放下',{...bridge,tested:true})
 add('趴斜凳哑铃划船','inclineRow',benchCamera,'稳稳拉回，控制下放',
-  {tested:true,posture:'incline',releaseSlow:true})
+  {tested:true,posture:'hinge',releaseSlow:true})
 add('坐凳哑铃弯举','curl',front,'一边做完再换，慢慢放回',
-  {tested:true,sides:true,releaseSlow:true})
+  {tested:true,posture:'elbows',sides:true,releaseSlow:true})
 // 交替提膝计的是单侧飞快收回的半个左右周期，抬膝端没有停顿。
 add('平板交替提膝','mountain',floor,'两边交替，收膝后伸直',{tested:true,posture:'floor',min:.4})
 add('坐姿腿屈伸','leg','手机放在斜前方约三米，镜头齐膝，拍全髋和两只脚。','伸直再放回，不甩腿',
-  {tested:true,posture:'incline'})
+  {tested:true,posture:'seated'})
 add('站姿髋部机往前抬腿','hip',side,'抬起再慢慢放下',{tested:true,releaseSlow:true})
-add('单臂划船','singleRow',seated,'一侧做完再换，慢慢送回',{sides:true,releaseSlow:true,posture:'incline'})
+add('单臂划船','singleRow',seated,'一侧做完再换，慢慢送回',{sides:true,releaseSlow:true,posture:'hinge'})
 
 export const moves = Object.freeze(definitions)
 const names = new Map(moves.map(move=>[move.name,move]))
@@ -68,12 +68,66 @@ export function geometry(landmarks,aspect) {
   if (!(l>.045 && l<.93) || Math.max(p[11].v,p[12].v)<.2 || Math.max(p[23].v,p[24].v)<.15) return null
   return {p,s,h,l,k:mid(25),a:mid(27),e:mid(13),w:mid(15),aspect}
 }
+// posture 同时指定取景先验。盲考也只需这个定性字段，不引入专用数值。
+const horizontal = new Set(['bridge','floor','side','flat'])
+
+// 在已校正宽高比的坐标系中，沿画面下、左、右分别假设重力方向。
+// 比较各方向的身体支点投影，证据弱或接近对角线时等下一次观测。
+export function orientation({posture},g) {
+  const {p,s,h,k,a,e,w,l}=g
+  const visible=i=>Math.max(p[i].v,p[i+1].v)>.2
+  function score(axis,sign) {
+    const below=(b,a)=>(b[axis]-a[axis])*sign/l
+    const torso=below(h,s)
+    if (horizontal.has(posture) && Math.abs(torso)>.63) return 0
+    switch (posture) {
+      case 'bridge': // 仰卧屈膝，脚比膝低，膝在肩上方
+        return visible(25) && visible(27) ? Math.min(below(a,k),below(s,k)) : 0
+      case 'floor': // 四点支撑，抬起一侧后另一侧仍在垫子上
+        const support=(i,base)=>Math.max(...[i,i+1].map(j=>p[j].v>.2 ? below(p[j],base) : 0))
+        return Math.min(support(15,s),support(25,h))
+      case 'side': // 侧桥看支撑肘，不把另一只手当作地面
+        return Math.max(...[0,1].map(i=>p[13+i].v>.2 ? below(p[13+i],p[11+i]) : 0))
+      case 'flat':
+      case 'incline': // 卧推，腕在肩上方，脚在髋下方
+        if (torso<-.45 || torso>.85) return 0
+        return (visible(15)?below(s,w):0)+(visible(27)?below(a,h):0)
+      case 'hinge': // 俯身划船，上臂下垂，膝在髋下方
+        if (torso<-.45 || torso>.85) return 0
+        return (visible(13)?below(e,s):0)+(visible(25)?below(k,h):0)
+      case 'seated': // 靠背倾斜，手垂在座位旁。小腿本身在运动，不能当竖线。
+        return torso>.2 && visible(15) ? torso+below(w,s) : 0
+      case 'elbows': // 弯举时上臂垂下，肘比坐姿前倾的躯干更接近重力方向
+        return torso>.48 && visible(13) ? torso+2*below(e,s) : 0
+      case 'pulldown': // 坐姿悬拉时脚应低于髋，排除背景里平躺的人
+        if (visible(27) && below(a,h)<.35) return 0
+        // 其余同直坐
+      default: // 站姿及直坐，以肩到髋为主，小腿辅助区分前倾
+        if (torso<=.48) return 0
+        const shin=visible(25) && visible(27) ? below(a,k) : 0
+        return torso+.5*shin
+    }
+  }
+  const scores=[score('y',1),score('x',-1),score('x',1),score('y',-1)]
+  const best=Math.max(...scores), index=scores.indexOf(best)
+  if (index===3 || best<.2 || scores.some((v,i)=>i!==index && best-v<.12)) return null
+  return [0,-1,1][index]
+}
+
+// 只转测量副本，单位和左右关节标签不变。跟人、画骨架和检查画面边缘均用原坐标。
+export function aligned(g,turn) {
+  if (!turn) return g
+  const rotate=({x,y,v})=>({x:-turn*y,y:turn*x,v})
+  return {...g,p:g.p.map(rotate),s:rotate(g.s),h:rotate(g.h),k:rotate(g.k),
+    a:rotate(g.a),w:rotate(g.w),e:rotate(g.e)}
+}
+
 // 负数只用来统一方向。躺姿、双手或双脚共同运动时不跟踪左右标签。
 export function measure(move,g,reverse=false,side=0) {
   const {p,s,h,l,e,w,k,a}=g
   const upright=(h.y-s.y)/l
-  if ((move.posture==='upright' && upright<.48) ||
-      (move.posture==='floor' && Math.abs(upright)>.63)) return null
+  if ((['upright','pulldown','elbows'].includes(move.posture) && upright<.48) ||
+      (horizontal.has(move.posture) && Math.abs(upright)>.63)) return null
   const wrist=(s.y-w.y)/l
   const eitherVisible=i=>Math.max(p[i].v,p[i+1].v)>move.visibility
   switch (move.signal) {

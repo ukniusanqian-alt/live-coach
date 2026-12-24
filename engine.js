@@ -1,5 +1,5 @@
 // 单向流式识别。所有时刻和持续时间均为秒，不读取系统时钟或页面。
-import {geometry, dist, measure} from './moves.js'
+import {geometry, dist, measure, orientation, aligned} from './moves.js'
 
 const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x))
 const sec=x=>Math.round(x*1000)/1000
@@ -8,16 +8,16 @@ function median(xs) {
   return a.length%2 ? a[m] : (a[m-1]+a[m])/2
 }
 
-function cueFor(m,r) {
+function cueFor(m,r,number) {
   // 朝下发力的动作和从上方起始的卧推，位置与用力方向不同。
   const out=m.downFirst?r.down:r.up, back=m.downFirst?r.up:r.down
   const effort=m.signal==='bench'?back:out, release=m.signal==='bench'?out:back
   if (m.pause===0 && r.top>.88) return '到顶就接着做，别停太久'
-  if (m.pause && r.top<m.pause*.78) return '伸到位后再稳住' + ({1:'一',2:'两',5:'五'}[m.pause]??m.pause) + '秒'
+  if (m.pause && r.top!=null && r.top<m.pause*.78) return '伸到位后再稳住' + ({1:'一',2:'两',5:'五'}[m.pause]??m.pause) + '秒'
   if (m.release && release<m.release*.66) return '放回再慢一点，数两秒'
   if (m.effort && effort<m.effort*.55) return '推起慢一点，用一秒'
   if ((m.releaseSlow && back<.48) || (m.slowOut && out<.48)) return '再慢一点，稳住节奏'
-  if (!r.full) return '这下幅度小了，累了就先歇'
+  if (number>3 && !r.full) return '这下幅度小了，累了就先歇'
   return ''
 }
 
@@ -29,6 +29,7 @@ function blend(a,b,weight) {
 // 都用最近最多五下的中位数。第一下归位后立即开始校准，分组、换人、换侧时不借用旧组。
 const recent=reps=>reps.slice(-5)
 const continuity=.8
+const trackWindow=1.25
 function idleTime(tr) {
   const limit=tr.m.idle
   const reps=recent(tr.reps), last=reps.at(-1)
@@ -59,8 +60,23 @@ class Cycle {
     this.last=-Infinity
     this.hold=0
   }
-  sample(t,raw,g,history) {
-    if (t-this.last>continuity) this.reset()
+  // 已开组、要求顶停的实时动作，最多接回一次短暂遮挡。原人位置、两侧的顶端
+  // 观测和已学到的行程都要吻合。回到底部仍需新帧确认，缺口不能当成停留证据。
+  samePeak(t,raw,g) {
+    const w=this.wave, m=this.m, gap=t-this.last
+    if (!w || w.resumed || w.returned || !m.pause || m.downFirst || !Number.isFinite(raw) ||
+        gap>Math.min(m.pause,trackWindow) || this.hold<m.tau) return false
+    const p=w.path.at(-1), span=w.peak-w.low
+    if (!w.norm || span<.8*w.norm || Math.max(dist(p.h,g.h),dist(p.s,g.s))>.1*p.l) return false
+    return Math.max(Math.abs(raw-w.peak),Math.abs(p.raw-w.peak))<=span*m.topBand
+  }
+  sample(t,raw,g,history,live) {
+    if (t-this.last>continuity) {
+      if (live && this.samePeak(t,raw,g)) {
+        this.wave.resumed=t
+        this.wave.missing=t-this.last
+      } else this.reset()
+    }
     if (!Number.isFinite(raw)) return
     const m=this.m
     const tail=this.tail
@@ -115,7 +131,7 @@ class Cycle {
     const span=w.peak-w.low
     const band=w.peak-span*m.topBand
     const first=path.find(p=>p.v>=band)
-    this.hold=v>=band?sec(t-first.t):0
+    this.hold=v>=band?sec(t-Math.max(first.t,w.resumed??first.t)):0
     // 回到通常起点以上约三分之一行程时算归位，同时要求本次已回走至少 55%。
     const release=w.norm
       ? clamp(Math.max(w.base,w.low)+w.norm*.33,w.low+span*.25,w.low+span*.45)
@@ -134,6 +150,9 @@ class Cycle {
       w.returned.since=t
     }
     if (t-w.returned.since<.065) return
+    // 尚未达到最短往返时长就回落，可能是伸展时短暂遮挡。先等两个平滑时间常数，
+    // 反弹就沿用原波形；确实归位仍按第一次越线的时间验长，等待本身不算动作。
+    if (w.returned.since-path[0].t<m.min && t-w.returned.since<2*m.tau) return
     this.wave=null
     this.hold=0
     this.tail=path.filter(p=>p.t>=w.returned.t)
@@ -143,7 +162,7 @@ class Cycle {
     const crossed=near.findLastIndex(p=>p.raw>release)
     const end=(near[crossed+1]??w.returned).t
     const begin=path[0]
-    if (end-begin.t<m.min || end-begin.t>m.max) return
+    if (end-begin.t-(w.missing||0)<m.min || end-begin.t>m.max) return
     if (!samePosition(m,begin,g)) return
     if (m.signal==='curl') {
       // 单臂弯举的峰值要有同侧腕部可见的证据，肘在肩下、手在肘上，两腕不能同时举过肩。
@@ -184,6 +203,10 @@ class Cycle {
       amplitude:sec(span),peak:sec(w.peak),full:span>=.8*w.norm,normal:sec(w.norm||span),
       side:m.sides?(this.side?'右':'左'):null,detected:sec(t)}
     if (m.signal==='row') r.wrist=sec(wrist)
+    if (w.resumed) {
+      r.missing=sec(w.missing)
+      r.top=null
+    }
     return r
   }
 }
@@ -192,11 +215,86 @@ function framing(g) {
   if (!g) return '没看到你，请站到画面中央'
   const {p,l,aspect}=g
   const edge=i=>p[i].y<.01 || p[i].y>.99 || p[i].x<.01*aspect || p[i].x>.99*aspect
-  if (l>.36) return '太近了，把手机往后挪，留出手脚的位置'
+  // 画面旋转后长边不变，避免真横屏把完整躺姿误报为太近。
+  const scale=l/Math.max(1,aspect)
+  if (scale>.36) return '太近了，把手机往后挪，留出手脚的位置'
   if ([0,15,16,27,28].some(edge) || Math.max(p[27].v,p[28].v)<.2 || Math.max(p[15].v,p[16].v)<.2)
     return '身体没拍全，请挪远手机，露出手脚和头顶'
-  if (l<.092) return '太远了，把手机往你这边挪一点'
+  if (scale<.092) return '太远了，把手机往你这边挪一点'
   return ''
+}
+
+// 只给模型已经看正的姿势投票。侧着也能算出关节，不代表这个方向适合连续跟踪。
+function cameraScore(move,people,aspect) {
+  let best=0
+  for (const points of people) {
+    const g=geometry(points,aspect)
+    if (!g || orientation(move,g)!==0) continue
+    const {p}=g
+    const joints=[0,11,12,13,14,15,16,23,24,25,26,27,28]
+    const visible=joints.reduce((sum,i)=>sum+clamp(p[i].v,0,1),0)/joints.length
+    if (visible<.35) continue
+    const signal=measure(move,g)
+    const usable=move.kind==='hold' ? signal===1 : Number.isFinite(signal)
+    // 远处的小人不应优先于前景。边缘截断只降权，仍可选好方向再提示取景。
+    const size=Math.min(1,g.l/Math.max(1,aspect)/.15)
+    best=Math.max(best,visible*size*(usable ? 1 : .65)*(framing(g) ? .85 : 1))
+  }
+  return best
+}
+
+// 摄像头才使用。探测阶段的三个输入各自单图推理，只把本帧选中的那一份交给引擎。
+export class CameraOrientation {
+  constructor(turn=0) {
+    this.turn=turn
+    this.scan()
+  }
+  scan() {
+    this.probing=true
+    this.samples=[]
+    this.nextSample=-Infinity
+    this.unclearSince=this.sidewaysSince=null
+  }
+  prepare(t,coach,live,aspect) {
+    if (this.move!==coach.move || this.aspect!==aspect) {
+      this.move=coach.move
+      this.aspect=aspect
+      this.scan()
+    }
+    // 手动加数、候选或正式开组一定锁定。已经在探测时允许完成投票，
+    // 否则侧桥第一帧就能开始试计时，永远等不到另两个方向的复核。
+    if (live || coach.rotationLocked(t,this.probing)) {
+      this.probing=false
+      this.unclearSince=this.sidewaysSince=null
+      return false
+    }
+    if (!this.probing && ((this.unclearSince!=null && t-this.unclearSince>=3) ||
+        (this.sidewaysSince!=null && t-this.sidewaysSince>=.6))) this.scan()
+    return this.probing
+  }
+  sample(t,detect) {
+    if (t<this.nextSample) return detect(this.turn)
+    this.nextSample=t+.1
+    const turns=[0,1,-1]
+    const frames=turns.map(turn=>detect(turn))
+    this.samples.push(turns.map((turn,i)=>cameraScore(this.move,frames[i],turn?1/this.aspect:this.aspect)))
+    if (this.samples.length===3) {
+      // 中位数要求至少两次有支持，避免一帧误检翻转。得分接近时保持现方向。
+      const scores=turns.map((_,i)=>median(this.samples.map(row=>row[i])))
+      const best=Math.max(...scores)
+      const winner=scores.indexOf(best)
+      if (scores.every((score,i)=>i===winner || best-score>.06)) this.turn=turns[winner]
+      this.probing=false
+    }
+    return frames[turns.indexOf(this.turn)]
+  }
+  observe(t,coach) {
+    const turn=coach.index<0 ? null : coach.focus?.turn
+    if (turn===0) this.unclearSince=null
+    else this.unclearSince??=t
+    if (turn) this.sidewaysSince??=t
+    else this.sidewaysSince=null
+  }
 }
 
 class Track {
@@ -209,7 +307,9 @@ class Track {
     this.cycles=Array.from({length:this.m.sides?2:1},(_,i)=>new Cycle(this.m,i))
     this.reps=[]
     this.active=false
-    this.cued=false
+    this.lastCue=new Map()
+    this.turn=null
+    this.disputed=null
     this.held=null
     this.hold=0
   }
@@ -233,9 +333,29 @@ class Track {
     this.seen=t
     this.index=index
   }
-  feed(g,index,t) {
+  feed(g,index,t,camera) {
     this.locate(g,index,t)
     const m=this.m
+    // 以人为单位定向。候选第一下或支撑计时开始后锁定，组末才重新判断。
+    if (!this.active && !this.reps.length && !this.held && !this.cycles.some(c=>c.wave && t-c.last<continuity)) {
+      const proposed=orientation(m,g)
+      if (this.turn!==null && this.turn!==proposed) {
+        this.disputed??=t
+        // 瞬时遮挡和抬腿都会使支点偏移。沿用最近的可靠方向，
+        // 持续冲突才清掉跨方向的起点，避免高帧率下只漏掉动作起步段。
+        if (t-this.disputed>=.25) {
+          for (const c of this.cycles) c.reset()
+          this.hold=0
+          this.turn=proposed
+          this.disputed=null
+        }
+      } else {
+        this.turn=proposed
+        this.disputed=null
+      }
+      if (this.turn===null) return
+    }
+    g=aligned(g,this.turn)
     if (m.kind==='hold') {
       if (measure(m,g)) {
         if (!this.held) this.held={start:t,last:t,seconds:0}
@@ -250,7 +370,7 @@ class Track {
     for (const c of this.cycles) {
       const raw=measure(m,g,this.reverse,c.side)
       const history=m.sides?this.reps.filter(r=>r.side===(c.side?'右':'左')):this.reps
-      const r=c.sample(t,raw,g,history)
+      const r=c.sample(t,raw,g,history,camera && this.active)
       if (r) found.push(r)
     }
     this.hold=Math.max(...this.cycles.map(c=>c.hold))
@@ -261,17 +381,23 @@ class Track {
 }
 
 export class Coach {
-  constructor(move,{aspect=9/16,reverse=false}={}) {
+  constructor(move,{aspect=9/16,reverse=false,camera=false}={}) {
     if (!move || !Number.isFinite(aspect) || aspect<=0) throw new TypeError('请指定动作和有效的画面宽高比')
     this.move=move
+    this.camera=camera
     this.aspect=aspect
     this.reverse=reverse
     this.tracks=[]
     this.focus=null
     this.index=-1
     this.hint=''
+    this.positioning=false
     this.hold=0
     this.time=-Infinity
+  }
+  rotationLocked(t,probing) {
+    return this.tracks.some(tr=>tr.active || tr.reps.length ||
+      (!probing && (tr.held || tr.cycles.some(c=>c.wave && t-c.last<continuity))))
   }
   resize(aspect) {
     if (!Number.isFinite(aspect) || aspect<=0 || aspect===this.aspect) return
@@ -287,6 +413,23 @@ export class Coach {
       if (!tr.active) tr.clear()
       else for (const c of tr.cycles) c.reset()
     }
+  }
+  // 孤立试拉还没有第二下作证。这里只决定要不要先读数，始终由连续动作确认入账。
+  canPreview(r,restStart) {
+    const m=this.move
+    if (m.signal==='leg' && -r.peak>r.amplitude/3) return false // 踝离髋高仍有较长行程
+    if (m.signal==='hip' && r.peak>1) return false // 两膝高差超过躯干长，可能是跳点
+    if (restStart==null) return true
+    // 歇息时人会调器械、松把手。划船须先伸出约一臂，弯举须充分屈肘，
+    // 并且来回都有稳定信号，或在顶端保持了至少一次短往返的时间。
+    if (m.signal==='row' && r.amplitude-r.peak<1) return false
+    if (m.signal==='curl') return r.peak>=.5 && (Math.min(r.up,r.down)>=m.tau || r.top>=m.min)
+    if (m.release && !m.downFirst) {
+      // 对有回程处方的拉推，休息前半段和急速回弹先等连续动作。
+      if (r.up+r.down<m.release/2 || r.down<m.release/5) return false
+      if (r.end-restStart<m.rest/2 && r.down<m.release*.66) return false
+    }
+    return true
   }
   _end(track,t,events) {
     if (track.active) {
@@ -312,12 +455,14 @@ export class Coach {
       } else if (prev && m.sides && prev.side!==rep.side) {
         const other=track.cycles[prev.side==='右'?1:0]
         if (other.wave || rep.start-prev.end<.9) return
+        const turn=track.turn
         this._end(track,t,events)
+        track.turn=turn // 同帧换手，保留刚测完的第一下所用的方向
         rep.bottom=0
       }
       track.reps.push(rep)
       if (track.reps.length<m.confirm) {
-        // 候选在归位时立即发出。确认开组前不读数、也不写训练记录。
+        // 候选在归位时立即发出。允许先报数，确认开组前不写训练记录。
         events.push({type:'candidate',at:sec(t),rep})
         return
       }
@@ -331,9 +476,13 @@ export class Coach {
     }
     const batch=opening ? track.reps : [rep]
     for (const item of batch) {
-      const cue=track.cued?'':cueFor(m,item)
-      if (cue) track.cued=true
-      events.push({type:'rep',at:sec(t),rep:item,cue,backfill:item.detected<sec(t)})
+      const backfill=item.detected<sec(t)
+      // 开组时不把第一下的旧提醒套在第二下上。同一动作内每类提示有唯一的句子。
+      const number=track.reps.length
+      let cue=backfill?'':cueFor(m,item,number)
+      if (number-(track.lastCue.get(cue)??-Infinity)<=3) cue=''
+      if (cue) track.lastCue.set(cue,number)
+      events.push({type:'rep',at:sec(t),rep:item,cue,backfill})
     }
   }
   tick(t) {
@@ -345,9 +494,9 @@ export class Coach {
       const last=tr.reps.at(-1)
       const moving=tr.cycles.some(c=>c.wave && t-c.last<continuity && t-c.wave.path[0].t<this.move.max)
       if (last && !moving && t-last.end>idleTime(tr)) this._end(tr,t,events)
-      if (!tr.active && t-tr.seen>1.25) this._end(tr,t,events)
+      if (!tr.active && t-tr.seen>trackWindow) this._end(tr,t,events)
     }
-    this.tracks=this.tracks.filter(tr=>tr.active || t-tr.seen<=1.25)
+    this.tracks=this.tracks.filter(tr=>tr.active || t-tr.seen<=trackWindow)
     if (!this.focus || t-this.focus.seen>.57) {
       this.index=-1
       this.hold=0
@@ -387,7 +536,7 @@ export class Coach {
         p.tr.locate(p.g,p.i,t)
         continue
       }
-      const rep=p.tr.feed(p.g,p.i,t)
+      const rep=p.tr.feed(p.g,p.i,t,this.camera)
       this._publish(p.tr,rep,t,events)
     }
     if (!this.focus?.active) {
@@ -397,6 +546,9 @@ export class Coach {
     const selected=current.find(p=>p.tr===this.focus)
     this.index=selected?.i??-1
     this.hint=framing(selected?.g)
+    // 全身可见但尚未摆到动作起点时，页面继续给该动作的摆放提示。
+    this.positioning=selected?.tr.turn===null
+    if (this.positioning && !this.hint) this.hint=this.move.camera || '请摆好起始姿势，拍到全身'
     this.hold=selected?.tr.hold??0
     return events
   }
