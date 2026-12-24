@@ -58,16 +58,21 @@ function voice() {
   const voices = synth?.getVoices().filter(v => v.localService && /^(zh|cmn)/i.test(v.lang)) || [];
   return voices.find(v => /CN|Hans/i.test(v.lang)) || voices[0];
 }
+// 苹果手机主屏幕图标里嗓音列表常常一开始是空的：空的时候不挑嗓音，交给手机自带中文嗓音念，
+// 否则点「开始」那一下念不出来，整组都会没声（苹果只认点按时念的第一句）。
+let heard = false;
 function say(text, interrupt = false) {
-  if (muted || !text) return;
+  if (muted || !text || !synth) return;
   const speaker = voice();
-  if (!speaker) return note('soundNote', '没有可用的本机中文语音，请看屏幕提示。');
+  const listEmpty = !synth.getVoices().length;
+  if (!speaker && !listEmpty) return note('soundNote', '没有可用的本机中文语音，请看屏幕提示。');
   note('soundNote');
   if (interrupt) synth.cancel();
   const line = new SpeechSynthesisUtterance(text);
-  line.voice = speaker;
-  line.lang = speaker.lang;
+  if (speaker) { line.voice = speaker; line.lang = speaker.lang; }
+  else line.lang = 'zh-CN';
   line.rate = 1.12;
+  line.onstart = () => { heard = true; note('soundNote'); };
   line.onerror = e => {
     if (!muted && !['canceled', 'interrupted'].includes(e.error))
       note('soundNote', '朗读未能播放，请检查设备声音或切换声音开关。');
@@ -768,7 +773,12 @@ async function start(manual = false) {
   let failure = '请允许使用摄像头，或先手动跟练。';
   try {
     if (!replay) {
-      say('准备，' + announceMove(), true);
+      // 苹果 17 起：声音按「播放」处理，不被静音开关压住（不支持的手机忽略）。
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+      if (say('准备，' + announceMove(), true) && !heard) setTimeout(() => {
+        if (!heard && !muted && token === generation)
+          note('soundNote', '没出声？看看手机是不是静音（侧边开关或控制中心的铃铛），再把音量调大。');
+      }, 3500);
       if (!hand) {
         if (!navigator.mediaDevices?.getUserMedia) {
           failure = '这里不能调用摄像头，请使用本机地址或安全连接。';
