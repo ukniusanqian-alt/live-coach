@@ -224,6 +224,13 @@ function jump(index) {
   updateMove();
   if (running) say(announceMove(), true);
 }
+// 标题两边的箭头：上一个、下一个动作。到头时按钮本身是灰的，这里再挡一次越界。
+for (const [id, step] of [['prev', -1], ['next', 1]]) {
+  $(id).onclick = () => {
+    const target = training.index + step;
+    if (target >= 0 && target < training.moves.length) jump(target);
+  };
+}
 function flash(text, t, seconds = 4) {
   message = text;
   messageUntil = t + seconds;
