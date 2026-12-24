@@ -3,6 +3,7 @@ import {getMove, moves} from './moves.js';
 import {Training} from './session.js';
 import {decodePlan, encodePlan, validatePlan} from './planlink.js';
 import {prepareOffline} from './offline.js';
+import {createVoice} from './voice.js';
 
 const $ = id => document.getElementById(id);
 const video = $('video'), canvas = $('skeleton'), pen = canvas.getContext('2d');
@@ -61,8 +62,16 @@ function voice() {
 // 苹果手机主屏幕图标里嗓音列表常常一开始是空的：空的时候不挑嗓音，交给手机自带中文嗓音念，
 // 否则点「开始」那一下念不出来，整组都会没声（苹果只认点按时念的第一句）。
 let heard = false;
+// 先放录好的声音（静音开关压不住、不靠手机嗓音）；包没装好或句子拼不全，才交给手机朗读。
+const clips = createVoice('./', () => { heard = true; note('soundNote'); });
+if (!replay) clips.load();
 function say(text, interrupt = false) {
-  if (muted || !text || !synth) return;
+  if (muted || !text) return;
+  if (clips.say(text, interrupt)) {
+    if (interrupt) synth?.cancel();
+    return true;
+  }
+  if (!synth) return;
   const speaker = voice();
   const listEmpty = !synth.getVoices().length;
   if (!speaker && !listEmpty) return note('soundNote', '没有可用的本机中文语音，请看屏幕提示。');
@@ -89,7 +98,7 @@ function framingFeedback(suggestion, t) {
   // 首帧起计，只在正常和异常之间切换时重新计时。屏幕照常显示最新问题。
   if (hintSince == null || Boolean(hint) !== Boolean(suggestion)) hintSince = t;
   hint = suggestion;
-  if (training.live || t - lastRep < 15 || muted || synth?.speaking || synth?.pending) return;
+  if (training.live || t - lastRep < 15 || muted || clips.busy || synth?.speaking || synth?.pending) return;
   if (!hint) {
     // 首次摆好只说开练。以后只有确实念过问题才说恢复，绝不提前解除十秒间隔。
     if (sawPerson && !warned) return;
@@ -121,8 +130,8 @@ $('mute').onclick = () => {
   muted = !muted;
   showSound();
   if (!replay) saveSetting('mute', muted ? '1' : '0');
-  if (muted) { synth?.cancel(); note('soundNote'); }
-  else say('声音已打开', true);
+  if (muted) { clips.cancel(); synth?.cancel(); note('soundNote'); }
+  else { clips.unlock(); say('声音已打开', true); }
 };
 
 async function stayAwake() {
@@ -737,7 +746,7 @@ function stop(complete = false) {
   const t = replay ? Math.max(lastFrame, complete ? video.duration : video.currentTime) : now();
   if (!busy && coach) events(coach.finish(t), t);
   if (training.live) commit(t, hold(t));
-  if (!muted) synth?.cancel();
+  if (!muted) { clips.cancel(); synth?.cancel(); }
   const count = training.rows.length;
   teardown();
   if (replay && complete) publishReplay(t);
@@ -775,6 +784,7 @@ async function start(manual = false) {
     if (!replay) {
       // 苹果 17 起：声音按「播放」处理，不被静音开关压住（不支持的手机忽略）。
       try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+      clips.unlock();
       if (say('准备，' + announceMove(), true) && !heard) setTimeout(() => {
         if (!heard && !muted && token === generation)
           note('soundNote', '没出声？看看手机是不是静音（侧边开关或控制中心的铃铛），再把音量调大。');
@@ -850,7 +860,7 @@ async function start(manual = false) {
 }
 $('cancel').onclick = () => {
   if (busy && !running) {
-    if (!muted) synth?.cancel();
+    if (!muted) { clips.cancel(); synth?.cancel(); }
     teardown();
   }
 };
